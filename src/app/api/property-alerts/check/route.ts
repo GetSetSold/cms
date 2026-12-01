@@ -62,8 +62,24 @@ export async function GET(req: NextRequest) {
     }
     if (criteria.beds) mq = mq.gte("BedroomsTotal", parseInt(criteria.beds));
     if (criteria.baths) mq = mq.gte("BathroomsTotalInteger", parseFloat(criteria.baths));
-    if (criteria.minPrice) mq = mq.gte("ListPrice", parseInt(criteria.minPrice));
-    if (criteria.maxPrice) mq = mq.lte("ListPrice", parseInt(criteria.maxPrice));
+    // Price range: rentals carry their price in TotalActualRent (ListPrice is
+    // null), so a rent search must filter on the rent — filtering ListPrice
+    // excludes every rental and the search can never match.
+    const minP = criteria.minPrice ? parseInt(criteria.minPrice) : null;
+    const maxP = criteria.maxPrice ? parseInt(criteria.maxPrice) : null;
+    if (minP != null || maxP != null) {
+      if (criteria.type === "rent") {
+        if (minP != null) mq = mq.gte("TotalActualRent", minP);
+        if (maxP != null) mq = mq.lte("TotalActualRent", maxP);
+      } else if (criteria.type === "sale") {
+        if (minP != null) mq = mq.gte("ListPrice", minP);
+        if (maxP != null) mq = mq.lte("ListPrice", maxP);
+      } else {
+        const saleConds = [minP != null ? `ListPrice.gte.${minP}` : null, maxP != null ? `ListPrice.lte.${maxP}` : null].filter(Boolean).join(",");
+        const rentConds = [minP != null ? `TotalActualRent.gte.${minP}` : null, maxP != null ? `TotalActualRent.lte.${maxP}` : null].filter(Boolean).join(",");
+        mq = mq.or(`and(${saleConds}),and(${rentConds})`);
+      }
+    }
     if (criteria.homeType) mq = mq.ilike("StructureTypeText", `%${criteria.homeType}%`);
     if (criteria.type === "rent") mq = mq.not("TotalActualRent", "is", null);
     if (criteria.type === "sale") mq = mq.not("ListPrice", "is", null);
@@ -95,16 +111,15 @@ export async function GET(req: NextRequest) {
       wouldSend: matchList.length > 0 && !dryRun,
     });
 
-    // Update last_notified_at and send email if we found matches (and not dry run).
+    // Send the email first; only advance last_notified_at after a successful
+    // send, so a failed send is retried on the next run instead of lost.
     if (!dryRun && matchList.length > 0) {
-      await cms.from("saved_searches").update({ last_notified_at: new Date().toISOString() }).eq("id", s.id);
-
-      // Send email via send-email edge function (system mode with to_email).
+      let sent = false;
       if (s.email) {
         const subject = `${matchList.length} new ${matchList.length === 1 ? "listing" : "listings"} matching your search`;
         const html = buildAlertEmail(s.criteria_summary || "Your saved search", matchList, s.unsubscribe_token);
         try {
-          await cms.functions.invoke("send-email", {
+          const { error: sendErr } = await cms.functions.invoke("send-email", {
             body: {
               to_email: s.email,
               subject,
@@ -114,12 +129,20 @@ export async function GET(req: NextRequest) {
               reply_to: "rohit@getsetsold.ca",
             },
           });
-          results[results.length - 1].emailSent = true;
+          if (sendErr) {
+            results[results.length - 1].emailError = sendErr.message;
+          } else {
+            sent = true;
+            results[results.length - 1].emailSent = true;
+          }
         } catch (e) {
           results[results.length - 1].emailError = e instanceof Error ? e.message : "Failed";
         }
       } else {
         results[results.length - 1].emailError = "No email address";
+      }
+      if (sent) {
+        await cms.from("saved_searches").update({ last_notified_at: new Date().toISOString() }).eq("id", s.id);
       }
     }
   }
