@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { createMlsClient, rawCitiesFor } from "@/lib/mls";
+import { createMlsClient, listingSlug, rawCitiesFor } from "@/lib/mls";
 import { brandedEmail } from "@/lib/emailTemplate";
 
 /**
@@ -43,6 +43,7 @@ export async function GET(req: NextRequest) {
       .from("grid")
       .select("ListingKey, ListingId, ListPrice, TotalActualRent, UnparsedAddress, City, BedroomsTotal, BathroomsTotalInteger, StructureTypeText, Media")
       .gte("OriginalEntryTimestamp", since.toISOString())
+      .order("OriginalEntryTimestamp", { ascending: false })
       .limit(10);
 
     if (criteria.cities && Array.isArray(criteria.cities) && criteria.cities.length) {
@@ -92,6 +93,7 @@ export async function GET(req: NextRequest) {
 
     const matchList = (matches ?? []).map((m: any) => ({
       key: m.ListingKey,
+      slug: listingSlug(m),
       mls: m.ListingId,
       price: m.ListPrice ?? m.TotalActualRent,
       address: m.UnparsedAddress,
@@ -171,7 +173,7 @@ function buildAlertEmail(criteriaSummary: string, matches: any[], unsubscribeTok
           ${m.baths ? `<span style="font-size:13px;color:#555;"><strong style="color:#111;">${m.baths}</strong> ba</span>` : ""}
           ${m.type ? `<span style="font-size:13px;color:#555;">${m.type}</span>` : ""}
         </div>
-        <a href="${siteUrl}/real-estate/${encodeURIComponent(m.key)}" style="display:inline-block;margin-top:14px;background:#111111;color:#ffffff;text-decoration:none;padding:10px 28px;border-radius:999px;font-size:14px;font-weight:600;">View Listing</a>
+        <a href="${siteUrl}/real-estate/${encodeURIComponent(m.key)}/${m.slug}" style="display:inline-block;margin-top:14px;background:#111111;color:#ffffff;text-decoration:none;padding:10px 28px;border-radius:999px;font-size:14px;font-weight:600;">View Listing</a>
       </div>
     </div>`).join("");
 
