@@ -5,15 +5,22 @@
  * effect the day AFTER its announcement. So on decision day itself Valet
  * still shows the old rate, and the guide/block look a day behind.
  *
- * This layer reads the Bank's own key-rate page — updated on announcement
- * day — and returns the latest announced decision with its effective date
- * (announcement + 1 business day). It is an *overlay*, not a replacement:
+ * This layer reads the Bank's press-release RSS feed — published minutes
+ * after each 9:45am ET announcement — and returns the latest announced
+ * decision with its effective date (announcement + 1 business day). It is
+ * an *overlay*, not a replacement:
  * - It only ever overrides the target rate (and the mechanically derived
  *   bank rate, target + 0.25). Prime is NEVER overridden here: prime
  *   follows bank announcements and arrives later, via Valet, as before.
  * - Any fetch or parse failure returns null and callers fall back to the
  *   existing Valet-only behaviour. A failed announced fetch must never
  *   break a page.
+ *
+ * Source note (Dec 9, 2026): the first version scraped the Bank's
+ * key-interest-rate page, but bankofcanada.ca sits behind Akamai bot
+ * protection and answers automated fetches with 403 Access Denied, so the
+ * layer silently never fired in production. The press-release feed is not
+ * blocked and carries the same facts in its first sentence.
  */
 
 export interface AnnouncedDecision {
@@ -27,61 +34,65 @@ export interface AnnouncedDecision {
   effectiveDate: string;
 }
 
-const KEY_RATE_URL =
-  "https://www.bankofcanada.ca/core-functions/monetary-policy/key-interest-rate/";
-
-const MONTHS: Record<string, string> = {
-  january: "01", february: "02", march: "03", april: "04", may: "05", june: "06",
-  july: "07", august: "08", september: "09", october: "10", november: "11", december: "12",
-};
+const PRESS_RELEASE_FEED_URL =
+  "https://www.bankofcanada.ca/content_type/press-releases/feed/";
 
 function stripTags(s: string): string {
   return s
     .replace(/<[^>]*>/g, " ")
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
+    .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function parseLongDate(cell: string): string | null {
-  // Tolerate a trailing footnote asterisk on the date cell.
-  const m = cell.replace(/\*+$/, "").trim().match(/^([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})$/);
-  if (!m) return null;
-  const month = MONTHS[m[1].toLowerCase()];
-  if (!month) return null;
-  return `${m[3]}-${month}-${m[2].padStart(2, "0")}`;
-}
-
-function parseChange(cell: string): number | null {
-  const c = cell.replace(/%/g, "").replace(/−/g, "-").trim();
-  if (c === "---" || c === "—" || c === "-" || c === "") return 0;
-  const n = parseFloat(c);
-  return isFinite(n) ? n : null;
-}
-
 /**
- * Parse the BoC key-rate history table out of the page HTML. The history
- * table comes first in the document, so the first row matching
- * "Month D, YYYY | target | change" is the latest announced decision.
- * Returns null when nothing matches (page redesigned, blocked, etc.).
+ * Parse the latest FAD (fixed announcement date) press release out of the
+ * Bank's press-release feed (RDF/RSS 1.0). The announcement date comes
+ * from the release URL slug (fad-press-release-YYYY-MM-DD); the target and
+ * change come from the description's first sentence, which the Bank words
+ * consistently:
+ *   hike: "increased its target for the overnight rate by 25 basis
+ *          points to 2.75%, with the Bank Rate at 3% ..."
+ *   cut:  "reduced its target for the overnight rate by 25 basis
+ *          points to 2.25%, ..."
+ *   hold: "held its target for the overnight rate at 2.25%, ..."
+ * Returns null when no FAD release matches (feed redesigned, blocked...).
  */
-export function parseKeyRatePage(html: string): Omit<AnnouncedDecision, "effectiveDate"> | null {
-  const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-  let row: RegExpExecArray | null;
-  while ((row = rowRe.exec(html)) !== null) {
-    const cellRe = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
-    const cells: string[] = [];
-    let cell: RegExpExecArray | null;
-    while ((cell = cellRe.exec(row[1])) !== null) cells.push(stripTags(cell[1]));
-    if (cells.length < 2) continue;
-    const date = parseLongDate(cells[0]);
+export function parsePressReleaseFeed(
+  xml: string,
+): Omit<AnnouncedDecision, "effectiveDate"> | null {
+  const itemRe = /<item [^>]*>([\s\S]*?)<\/item>/gi;
+  let item: RegExpExecArray | null;
+  while ((item = itemRe.exec(xml)) !== null) {
+    const link = item[1].match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "";
+    const date = link.match(/fad-press-release-(\d{4}-\d{2}-\d{2})/)?.[1];
     if (!date) continue;
-    const target = parseFloat(cells[1].replace(/%/g, "").trim());
-    if (!isFinite(target)) continue;
-    const change = cells.length >= 3 ? parseChange(cells[2]) : 0;
-    if (change === null) continue;
-    return { date, target, change };
+    const desc = stripTags(
+      item[1].match(/<description>([\s\S]*?)<\/description>/i)?.[1] ?? "",
+    );
+    const moved = desc.match(
+      /(increased|reduced) its target for the overnight rate by (\d+(?:\.\d+)?) basis points to (\d+(?:\.\d+)?)%/i,
+    );
+    if (moved) {
+      const target = parseFloat(moved[3]);
+      const bps = parseFloat(moved[2]);
+      if (!isFinite(target) || !isFinite(bps)) continue;
+      const change = (moved[1].toLowerCase() === "increased" ? bps : -bps) / 100;
+      return { date, target, change };
+    }
+    const held = desc.match(
+      /held its target for the overnight rate at (\d+(?:\.\d+)?)%/i,
+    );
+    if (held) {
+      const target = parseFloat(held[1]);
+      if (!isFinite(target)) continue;
+      return { date, target, change: 0 };
+    }
+    // Latest FAD release didn't parse — don't fall through to an older
+    // decision and present it as current.
+    return null;
   }
   return null;
 }
@@ -106,10 +117,10 @@ export function effectiveDateFor(announcementIso: string): string {
  */
 export async function fetchAnnouncedDecision(): Promise<AnnouncedDecision | null> {
   try {
-    const r = await fetch(KEY_RATE_URL, { next: { revalidate: 300 } });
+    const r = await fetch(PRESS_RELEASE_FEED_URL, { next: { revalidate: 300 } });
     if (!r.ok) return null;
-    const html = await r.text();
-    const parsed = parseKeyRatePage(html);
+    const xml = await r.text();
+    const parsed = parsePressReleaseFeed(xml);
     if (!parsed) return null;
     return { ...parsed, effectiveDate: effectiveDateFor(parsed.date) };
   } catch {
