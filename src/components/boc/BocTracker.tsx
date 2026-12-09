@@ -5,6 +5,9 @@ import {
   BOC_API, BOC_SERIES, BOC_SCHEDULE,
   fmtRate, fmtDate, nextBocDecision, bocChanges, type BocChange,
 } from "@/lib/boc";
+import {
+  PRESS_RELEASE_FEED_URL, parsePressReleaseFeed, effectiveDateFor,
+} from "@/lib/boc-announced";
 
 const CPI_SERIES = "V41690973";
 
@@ -299,12 +302,19 @@ export function BocTracker() {
   useEffect(() => {
     let alive = true;
     (async () => {
-      // Announced layer: the Bank's key-rate page updates on announcement
-      // day, while Valet's daily series only reflects the change the next
-      // business day. A failed announced fetch simply leaves Valet-only
-      // behaviour in place.
+      // Announced layer: the Bank announces on decision day, while
+      // Valet's daily series only reflects the change the next business
+      // day. Try our API first; Akamai blocks Cloudflare Workers egress
+      // to bankofcanada.ca, so on failure fetch the Bank's CORS-open
+      // press-release feed directly from the browser and parse it here.
+      // A failed announced fetch simply leaves Valet-only behaviour.
       try {
-        const a = await fetch("/api/boc-announced").then((r) => (r.ok ? r.json() : null));
+        let a = await fetch("/api/boc-announced").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        if (!a) {
+          const xml = await fetch(PRESS_RELEASE_FEED_URL).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+          const parsed = xml ? parsePressReleaseFeed(xml) : null;
+          if (parsed) a = { ...parsed, effectiveDate: effectiveDateFor(parsed.date) };
+        }
         if (alive && a && typeof a.target === "number" && typeof a.date === "string" && typeof a.effectiveDate === "string") {
           setAnnounced({ date: a.date, target: a.target, change: typeof a.change === "number" ? a.change : 0, effectiveDate: a.effectiveDate });
         }

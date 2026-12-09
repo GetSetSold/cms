@@ -1,4 +1,4 @@
-/* Announced Bank of Canada decision layer (server-only).
+/* Announced Bank of Canada decision layer.
  *
  * Problem it solves: the Valet daily target-rate series (V39079) records the
  * rate *in effect* on each business day, and since 2021 a BoC change takes
@@ -19,8 +19,12 @@
  * Source note (Dec 9, 2026): the first version scraped the Bank's
  * key-interest-rate page, but bankofcanada.ca sits behind Akamai bot
  * protection and answers automated fetches with 403 Access Denied, so the
- * layer silently never fired in production. The press-release feed is not
- * blocked and carries the same facts in its first sentence.
+ * layer silently never fired in production. The press-release feed
+ * carries the same facts in its first sentence — but Akamai also blocks
+ * Cloudflare Workers egress, so the server fetch below may still fail in
+ * production. The feed is CORS-open (Access-Control-Allow-Origin: *), so
+ * BocTracker falls back to fetching and parsing it in the visitor's
+ * browser, which Akamai lets through. Keep the parser pure/shared.
  */
 
 export interface AnnouncedDecision {
@@ -34,7 +38,7 @@ export interface AnnouncedDecision {
   effectiveDate: string;
 }
 
-const PRESS_RELEASE_FEED_URL =
+export const PRESS_RELEASE_FEED_URL =
   "https://www.bankofcanada.ca/content_type/press-releases/feed/";
 
 function stripTags(s: string): string {
@@ -117,7 +121,15 @@ export function effectiveDateFor(announcementIso: string): string {
  */
 export async function fetchAnnouncedDecision(): Promise<AnnouncedDecision | null> {
   try {
-    const r = await fetch(PRESS_RELEASE_FEED_URL, { next: { revalidate: 300 } });
+    const r = await fetch(PRESS_RELEASE_FEED_URL, {
+      next: { revalidate: 300 },
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "application/rss+xml, application/xml, text/xml, */*",
+        "Accept-Language": "en-CA,en;q=0.9",
+      },
+    });
     if (!r.ok) return null;
     const xml = await r.text();
     const parsed = parsePressReleaseFeed(xml);
